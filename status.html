@@ -1,0 +1,84 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Winter Whispers - connection check</title>
+<style>
+body{font:16px/1.5 system-ui,sans-serif;max-width:680px;margin:30px auto;padding:0 16px;color:#1b2a22;background:#f4f8f5}
+h1{font-size:22px}li{margin:8px 0;list-style:none;padding:10px 12px;border-radius:8px;background:#fff;border:1px solid #d5e3da}
+.ok{border-color:#2f9d6b}.bad{border-color:#b3261e;background:#fff3f2}b{display:inline-block;min-width:3.2em}
+button{font:inherit;padding:10px 18px;border-radius:8px;border:0;background:#14573d;color:#fff;cursor:pointer}
+code{background:#e8f0ea;padding:1px 5px;border-radius:4px;word-break:break-all}
+</style></head><body>
+<h1>Winter Whispers: shared database check</h1>
+<p>Open this page through WAMP/Apache, not as a local file or static preview. Every check must show PASS. It tests the MySQL table, the uploads folder and the public links.</p>
+<button id="go">Run check again</button><ul id="out" style="padding:0;margin-top:16px"></ul>
+<script src="assets/js/config.js"></script>
+<script>
+(function () {
+  var C = window.WW_CONFIG || {}, out = document.getElementById('out');
+  var API = C.PHP_API || '', UP = C.UPLOADS_DIR || 'uploads/';
+  function row(ok, name, detail) {
+    var li = document.createElement('li'); li.className = ok ? 'ok' : 'bad';
+    var b = document.createElement('b'); b.textContent = ok ? 'PASS' : 'FAIL';
+    li.append(b, ' ' + name);
+    if (detail) { var d = document.createElement('div'); d.textContent = detail; li.append(d); }
+    out.append(li); return ok;
+  }
+  async function api(action, opts, qs) {
+    var r = await fetch(API + '?action=' + action + (qs || ''), Object.assign({ cache: 'no-store' }, opts || {}));
+    var j = null; try { j = await r.json(); } catch (e) { /* ignore */ }
+    return { ok: r.ok, status: r.status, j: j || {} };
+  }
+  function post(action, obj) {
+    return api(action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) });
+  }
+  async function run() {
+    out.replaceChildren();
+    if (!API) { row(false, 'PHP_API in assets/js/config.js', 'The setting is empty. It must be api/index.php.'); return; }
+    var id = 'check-' + Date.now(), n = 0;
+    try {
+      var p = await api('ping');
+      var nf = p.status === 404
+        ? 'PHP API not found or PHP is not running. Keep api/index.php next to index.html and serve the site through WAMP/Apache; static previews do not execute PHP.'
+        : (p.j.message || ('status ' + p.status) + '. Check api/config.php and confirm WAMP MySQL is running.');
+      if (!row(p.ok && p.j.ok, 'PHP API and MySQL connection', p.ok ? '' : nf)) return;
+      n = p.j.media;
+      row(true, 'Uploads allowed up to: ' + p.j.upload_max_filesize + ' per file (post limit ' + p.j.post_max_size + ')',
+        /^(6[4-9]|[7-9]\d|\d{3,})M?$/i.test(String(p.j.upload_max_filesize)) ? '' : 'Ask your host to raise upload_max_filesize and post_max_size to 64M (the .user.ini file does this on most hosts).');
+    } catch (e) {
+      var where = location.protocol === 'file:'
+        ? 'This page was opened from a file on your computer. Start WAMP and open http://localhost/your-project/status.html instead.'
+        : 'Browser error: ' + e.message + '. Tried ' + API + '?action=ping on ' + location.origin + '. Start WAMP Apache and MySQL, then open the project through http://localhost/your-project/; Live Server and static hosts cannot run this PHP API.';
+      row(false, 'Reach api/index.php', where); return;
+    }
+
+    try {
+      var s = await post('set', { collection: '_check', id: id, data: { t: 1 } });
+      if (!row(s.ok, 'Database write', s.ok ? '' : s.j.message)) return;
+      var g = await api('get', null, '&collection=_check&id=' + id);
+      row(g.ok && g.j.exists, 'Saved data can be read back (this is what lets OTHER devices see uploads)', g.j.exists ? '' : 'Written but not readable. Check the MySQL user permissions.');
+      var d = await post('delete', { collection: '_check', id: id });
+      row(d.ok, 'Database delete', d.ok ? '' : d.j.message);
+    } catch (e) { row(false, 'Database write/read', String(e)); }
+
+    try {
+      var png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), function (c) { return c.charCodeAt(0); });
+      var fd = new FormData(); fd.append('file', new Blob([png], { type: 'image/png' }), 'check.png');
+      var u = await api('upload', { method: 'POST', body: fd });
+      if (!row(u.ok && u.j.id, 'Photo/video upload', u.ok ? '' : u.j.message)) { /* continue */ }
+      else {
+        var link = UP + encodeURIComponent(u.j.id);
+        var f = await fetch(link, { cache: 'no-store' });
+        row(f.ok, 'Public link works (other devices can see files)', f.ok ? '' : 'status ' + f.status + '. Check that the uploads folder exists and is readable.');
+        await post('deleteFile', { id: u.j.id });
+      }
+    } catch (e) { row(false, 'Upload', String(e)); }
+
+    var bad = out.querySelectorAll('.bad').length;
+    var m = document.createElement('p');
+    m.style.fontWeight = '600';
+    m.textContent = bad ? 'Some checks failed. Fix the FAIL items above, then press Run check again.'
+      : 'All good. Shared uploads: ' + n + '. Uploads from any device are visible on every other device.';
+    out.append(m);
+  }
+  document.getElementById('go').onclick = run; run();
+})();
+</script></body></html>

@@ -1,0 +1,182 @@
+<?php
+/*
+ * Winter Whispers - shared storage API (PHP + MySQL).
+ * Used by assets/js/storage-adapter.js. No login: everyone who opens the site can add, view,
+ * edit and delete uploads, as the event requires. The table is created automatically on first use.
+ */
+declare(strict_types=1);
+
+header('Cache-Control: no-store');
+header('X-Content-Type-Options: nosniff');
+
+function respond($data, int $code = 200): void {
+    http_response_code($code);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+function fail(string $msg, int $code = 400): void {
+    respond(['message' => $msg], $code);
+}
+
+$cfgFile = __DIR__ . '/config.php';
+if (!is_file($cfgFile)) {
+    fail('api/config.php is missing. Restore the default WAMP settings or run setup.php.', 500);
+}
+$cfg = require $cfgFile;
+
+const WW_MAX_BYTES = 52428800; // 50 MB per file
+const WW_MAX_JSON  = 1048576;  // 1 MB per text request
+const WW_MIME = [
+    'image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp', 'image/gif' => 'gif',
+    'video/mp4' => 'mp4', 'video/webm' => 'webm', 'video/quicktime' => 'mov',
+];
+const WW_DDL = "CREATE TABLE IF NOT EXISTS ww_docs (
+    collection VARCHAR(40)  NOT NULL,
+    id         VARCHAR(120) NOT NULL,
+    data       LONGTEXT     NOT NULL,
+    updated_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (collection, id),
+    KEY ww_collection_idx (collection)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
+
+$uploadDir = dirname(__DIR__) . '/uploads';
+
+function valid_collection(string $c): bool { return (bool)preg_match('/^[a-z_]{1,40}$/', $c); }
+function valid_id(string $i): bool { return (bool)preg_match('/^[A-Za-z0-9_-]{1,120}$/', $i); }
+function decode_data($raw) {
+    $d = json_decode((string)$raw, true);
+    return (is_array($d) && $d) ? $d : new stdClass();
+}
+
+$dbName = (string)($cfg['db_name'] ?? '');
+if (!preg_match('/^[A-Za-z0-9_]{1,64}$/', $dbName)) {
+    fail('The database name in api/config.php must contain only letters, numbers and underscores.', 500);
+}
+$mysqlDsn = 'mysql:host=' . ($cfg['db_host'] ?? 'localhost')
+          . ';port=' . (int)($cfg['db_port'] ?? 3306) . ';charset=utf8mb4';
+$pdoOptions = [
+    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    PDO::ATTR_EMULATE_PREPARES => false,
+];
+$dbUser = (string)($cfg['db_user'] ?? '');
+$dbPass = (string)($cfg['db_pass'] ?? '');
+
+try {
+    try {
+        $pdo = new PDO($mysqlDsn . ';dbname=' . $dbName, $dbUser, $dbPass, $pdoOptions);
+    } catch (Throwable $databaseError) {
+        // WAMP's default root account can create the app database on first use.
+        $server = new PDO($mysqlDsn, $dbUser, $dbPass, $pdoOptions);
+        $server->exec('CREATE DATABASE IF NOT EXISTS `' . $dbName . '` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci');
+        $pdo = new PDO($mysqlDsn . ';dbname=' . $dbName, $dbUser, $dbPass, $pdoOptions);
+    }
+} catch (Throwable $e) {
+    fail('Cannot connect to MySQL. Check that WAMP MySQL is running and api/config.php has the correct host, port, username and password. The MySQL user must be allowed to create the database on first use.', 500);
+}
+
+try {
+    $pdo->exec(WW_DDL);
+} catch (Throwable $e) {
+    fail('Cannot create the shared-storage table. Check that the MySQL user can create tables in the configured database.', 500);
+}
+
+$action = $_GET['action'] ?? '';
+$body = [];
+if (in_array($action, ['set', 'delete', 'deleteFile'], true)) {
+    if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Use POST for this action.', 405);
+    $raw = file_get_contents('php://input', false, null, 0, WW_MAX_JSON + 1);
+    if (strlen((string)$raw) > WW_MAX_JSON) fail('Request is too large.', 413);
+    $body = json_decode((string)$raw, true);
+    if (!is_array($body)) fail('Request body must be JSON.');
+}
+
+try {
+    switch ($action) {
+
+    case 'ping': {
+        $n = (int)$pdo->query("SELECT COUNT(*) FROM ww_docs WHERE collection = 'media'")->fetchColumn();
+        respond([
+            'ok' => true, 'media' => $n,
+            'upload_max_filesize' => ini_get('upload_max_filesize'),
+            'post_max_size' => ini_get('post_max_size'),
+        ]);
+    }
+
+    case 'list': {
+        $c = (string)($_GET['collection'] ?? '');
+        if (!valid_collection($c)) fail('Bad collection name.');
+        $st = $pdo->prepare('SELECT id, data FROM ww_docs WHERE collection = ?');
+        $st->execute([$c]);
+        $docs = [];
+        foreach ($st->fetchAll() as $row) {
+            $docs[] = ['id' => $row['id'], 'data' => decode_data($row['data'])];
+        }
+        respond(['docs' => $docs]);
+    }
+
+    case 'get': {
+        $c = (string)($_GET['collection'] ?? ''); $i = (string)($_GET['id'] ?? '');
+        if (!valid_collection($c) || !valid_id($i)) fail('Bad collection or id.');
+        $st = $pdo->prepare('SELECT data FROM ww_docs WHERE collection = ? AND id = ?');
+        $st->execute([$c, $i]);
+        $row = $st->fetch();
+        respond($row ? ['exists' => true, 'data' => decode_data($row['data'])] : ['exists' => false]);
+    }
+
+    case 'set': {
+        $c = (string)($body['collection'] ?? ''); $i = (string)($body['id'] ?? '');
+        if (!valid_collection($c) || !valid_id($i)) fail('Bad collection or id.');
+        $data = $body['data'] ?? [];
+        if (!is_array($data)) fail('data must be an object.');
+        $json = json_encode($data, JSON_UNESCAPED_UNICODE);
+        $st = $pdo->prepare('INSERT INTO ww_docs (collection, id, data) VALUES (?, ?, ?)
+                             ON DUPLICATE KEY UPDATE data = VALUES(data)');
+        $st->execute([$c, $i, $json]);
+        respond(['ok' => true]);
+    }
+
+    case 'delete': {
+        $c = (string)($body['collection'] ?? ''); $i = (string)($body['id'] ?? '');
+        if (!valid_collection($c) || !valid_id($i)) fail('Bad collection or id.');
+        $st = $pdo->prepare('DELETE FROM ww_docs WHERE collection = ? AND id = ?');
+        $st->execute([$c, $i]);
+        respond(['ok' => true]);
+    }
+
+    case 'upload': {
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Use POST for this action.', 405);
+        if (empty($_FILES['file'])) {
+            $len = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);
+            fail($len > 0 ? 'File is larger than the server upload limit. Ask the host to raise upload_max_filesize and post_max_size to 64M.' : 'No file received.', 413);
+        }
+        $f = $_FILES['file'];
+        if ($f['error'] !== UPLOAD_ERR_OK) {
+            fail($f['error'] === UPLOAD_ERR_INI_SIZE || $f['error'] === UPLOAD_ERR_FORM_SIZE
+                ? 'File is larger than the server upload limit. Ask the host to raise upload_max_filesize to 64M.'
+                : 'Upload failed (error ' . $f['error'] . ').', 413);
+        }
+        if ($f['size'] > WW_MAX_BYTES) fail('File is too large (50 MB limit).', 413);
+        $mime = (new finfo(FILEINFO_MIME_TYPE))->file($f['tmp_name']);
+        if (!isset(WW_MIME[$mime])) fail('This file type is not allowed. Use JPG, PNG, WEBP, GIF, MP4, MOV or WEBM.', 415);
+        if (!is_dir($uploadDir) && !mkdir($uploadDir, 0755, true)) fail('Cannot create the uploads folder on the server.', 500);
+        $name = bin2hex(random_bytes(16)) . '.' . WW_MIME[$mime];
+        if (!move_uploaded_file($f['tmp_name'], $uploadDir . '/' . $name)) fail('Cannot save the file on the server. Check that the uploads folder is writable.', 500);
+        respond(['id' => $name]);
+    }
+
+    case 'deleteFile': {
+        $id = (string)($body['id'] ?? '');
+        if (!preg_match('/^[a-f0-9]{32}\.(jpg|png|webp|gif|mp4|webm|mov)$/', $id)) fail('Bad file id.');
+        $path = $uploadDir . '/' . $id;
+        if (is_file($path)) unlink($path);
+        respond(['ok' => true]);
+    }
+
+    default:
+        fail('Unknown action.', 400);
+    }
+} catch (Throwable $e) {
+    fail('Database error. Check api/config.php and the MySQL user permissions.', 500);
+}
