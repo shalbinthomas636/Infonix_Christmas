@@ -25,7 +25,7 @@ code{background:#e8f0ea;padding:1px 5px;border-radius:4px;word-break:break-all}
   async function api(action, opts, qs) {
     var r = await fetch(API + '?action=' + action + (qs || ''), Object.assign({ cache: 'no-store' }, opts || {}));
     var j = null; try { j = await r.json(); } catch (e) { /* ignore */ }
-    return { ok: r.ok, status: r.status, j: j || {} };
+    return { ok: r.ok, status: r.status, j: j, contentType: r.headers.get('content-type') || '' };
   }
   function post(action, obj) {
     return api(action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) });
@@ -38,15 +38,18 @@ code{background:#e8f0ea;padding:1px 5px;border-radius:4px;word-break:break-all}
       var p = await api('ping');
       var nf = p.status === 404
         ? 'PHP API not found or PHP is not running. Keep api/index.php next to index.html and serve the site through WAMP/Apache; static previews do not execute PHP.'
-        : (p.j.message || ('status ' + p.status) + '. Check api/config.php and confirm WAMP MySQL is running.');
-      if (!row(p.ok && p.j.ok, 'PHP API and MySQL connection', p.ok ? '' : nf)) return;
+        : ((p.j && p.j.message) || ('status ' + p.status) + '. Check api/config.php and confirm WAMP MySQL is running.');
+      var detail = p.j && p.j.message ? p.j.message : (!p.j && p.ok
+        ? 'The URL returned HTTP 200 but not JSON' + (p.contentType ? ' (' + p.contentType + ')' : '') + '. Check that this page and api/index.php are in the same folder under WAMP, and that PHP is executing.'
+        : nf);
+      if (!row(p.ok && p.j && p.j.ok, 'PHP API and MySQL connection', p.ok && p.j && p.j.ok ? '' : detail)) return;
       n = p.j.media;
       row(true, 'Uploads allowed up to: ' + p.j.upload_max_filesize + ' per file (post limit ' + p.j.post_max_size + ')',
         /^(6[4-9]|[7-9]\d|\d{3,})M?$/i.test(String(p.j.upload_max_filesize)) ? '' : 'Ask your host to raise upload_max_filesize and post_max_size to 64M (the .user.ini file does this on most hosts).');
     } catch (e) {
       var where = location.protocol === 'file:'
-        ? 'This page was opened from a file on your computer. Start WAMP and open http://localhost/your-project/status.html instead.'
-        : 'Browser error: ' + e.message + '. Tried ' + API + '?action=ping on ' + location.origin + '. Start WAMP Apache and MySQL, then open the project through http://localhost/your-project/; Live Server and static hosts cannot run this PHP API.';
+        ? 'This page was opened from a file on your computer. Start WAMP and open http://localhost/Winter_Whispers_PHP_MySQL/status.html instead.'
+        : 'Browser error: ' + e.message + '. Tried ' + API + '?action=ping on ' + location.origin + '. Start WAMP Apache and MySQL, then open http://localhost/Winter_Whispers_PHP_MySQL/; Live Server and static hosts cannot run this PHP API.';
       row(false, 'Reach api/index.php', where); return;
     }
 

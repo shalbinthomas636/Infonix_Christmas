@@ -322,13 +322,16 @@
       try { res = await fetch(PHP_API + '?action=' + action + (qs || ''), Object.assign({ cache: 'no-store' }, opts || {})); }
       catch (e) {
         throw new Error(location.protocol === 'file:'
-          ? 'This page was opened as a local file. Open it through WAMP at http://localhost/... so PHP and MySQL can run.'
-          : 'Cannot reach the PHP API. Open this site through WAMP/Apache (http://localhost/...) and confirm api/index.php is present; file previews, Live Server, Netlify and Vercel do not run this PHP API.');
+          ? 'This page was opened as a local file. Open http://localhost/Winter_Whispers_PHP_MySQL/ through WAMP so PHP and MySQL can run.'
+          : 'Cannot reach the PHP API. Open http://localhost/Winter_Whispers_PHP_MySQL/ through WAMP and confirm api/index.php is present; file previews, Live Server, Netlify and Vercel do not run this PHP API.');
       }
       var j = null;
       try { j = await res.json(); } catch (e) { /* not JSON */ }
       if (!res.ok) throw new Error((j && j.message) || ('Server error ' + res.status));
-      return j || {};
+      if (!j || typeof j !== 'object') {
+        throw new Error('The PHP URL responded but did not return JSON. Make sure this page and api/index.php are served from the same WAMP project folder.');
+      }
+      return j;
     }
     function post(action, obj) {
       return req(action, '', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) });
@@ -436,7 +439,13 @@
       try {
         var r = await fetch(PHP_API + '?action=ping', { cache: 'no-store' });
         var j = null; try { j = await r.json(); } catch (e) { /* ignore */ }
-        if (!r.ok || !j || !j.ok) throw new Error((j && j.message) || ('status ' + r.status));
+        if (!r.ok || !j || !j.ok) {
+          var message = j && j.message;
+          if (!message && r.ok) {
+            message = 'PHP_API returned HTTP ' + r.status + ' but not a valid MySQL health response. Open the WAMP copy of this project and confirm api/index.php is beside index.html.';
+          }
+          throw new Error(message || ('PHP API request failed with status ' + r.status));
+        }
         show(function () {
           var el = pill('● Shared database connected (MySQL) · ' + j.media + ' shared upload' + (j.media === 1 ? '' : 's'), true);
           setTimeout(function () { el.style.opacity = '0'; setTimeout(function () { el.remove(); }, 900); }, 12000);
