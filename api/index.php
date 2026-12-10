@@ -1,6 +1,8 @@
 <?php
 /*
- * Winter Whispers - shared storage API (PHP + MySQL).
+ * Winter Whispers - shared storage API (PHP).
+ * Default database: a built-in SQLite file in api/data/ (no server or password needed).
+ * Optional: MySQL / MariaDB, selected with db_driver = 'mysql' in api/config.php.
  * Used by assets/js/storage-adapter.js. No login: everyone who opens the site can add, view,
  * edit and delete uploads, as the event requires. The table is created automatically on first use.
  */
@@ -21,9 +23,12 @@ function fail(string $msg, int $code = 400): void {
 
 $cfgFile = __DIR__ . '/config.php';
 if (!is_file($cfgFile)) {
-    fail('api/config.php is missing. Restore the default WAMP settings or run setup.php.', 500);
+    fail('api/config.php is missing. Restore the default settings from the project files.', 500);
 }
 $cfg = require $cfgFile;
+if (!is_array($cfg)) {
+    fail('api/config.php must return its settings array.', 500);
+}
 
 const WW_MAX_BYTES = 52428800; // 50 MB per file
 const WW_MAX_JSON  = 1048576;  // 1 MB per text request
@@ -31,7 +36,7 @@ const WW_MIME = [
     'image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp', 'image/gif' => 'gif',
     'video/mp4' => 'mp4', 'video/webm' => 'webm', 'video/quicktime' => 'mov',
 ];
-const WW_DDL = "CREATE TABLE IF NOT EXISTS ww_docs (
+const WW_DDL_MYSQL = "CREATE TABLE IF NOT EXISTS ww_docs (
     collection VARCHAR(40)  NOT NULL,
     id         VARCHAR(120) NOT NULL,
     data       LONGTEXT     NOT NULL,
@@ -39,6 +44,14 @@ const WW_DDL = "CREATE TABLE IF NOT EXISTS ww_docs (
     PRIMARY KEY (collection, id),
     KEY ww_collection_idx (collection)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
+const WW_DDL_SQLITE = "CREATE TABLE IF NOT EXISTS ww_docs (
+    collection TEXT NOT NULL,
+    id         TEXT NOT NULL,
+    data       TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (collection, id)
+)";
+const WW_DATA_HTACCESS = "Options -Indexes\n<IfModule mod_authz_core.c>\n  Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n  Deny from all\n</IfModule>\n";
 
 $uploadDir = dirname(__DIR__) . '/uploads';
 
@@ -49,38 +62,81 @@ function decode_data($raw) {
     return (is_array($d) && $d) ? $d : new stdClass();
 }
 
-$dbName = (string)($cfg['db_name'] ?? '');
-if (!preg_match('/^[A-Za-z0-9_]{1,64}$/', $dbName)) {
+/* Resolve the SQLite file path. Relative paths are taken from the api/ folder. */
+function ww_sqlite_path(array $cfg): string {
+    $rel = trim((string)($cfg['sqlite_file'] ?? ''));
+    if ($rel === '') $rel = 'data/winter_whispers.sqlite';
+    if (preg_match('#^([A-Za-z]:|/)#', $rel)) return $rel;
+    return __DIR__ . '/' . $rel;
+}
+
+/* Open (and create on first use) the built-in SQLite database file. */
+function ww_open_sqlite(array $cfg, array $opts): PDO {
+    $file = ww_sqlite_path($cfg);
+    $dir = dirname($file);
+    if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+        throw new RuntimeException('Cannot create the data folder: ' . $dir);
+    }
+    $guard = $dir . '/.htaccess';
+    if (!is_file($guard)) {
+        @file_put_contents($guard, WW_DATA_HTACCESS);
+    }
+    $pdo = new PDO('sqlite:' . $file, null, null, $opts);
+    $pdo->exec('PRAGMA busy_timeout = 5000'); // wait if another visitor is saving at the same moment
+    try { $pdo->exec('PRAGMA journal_mode = WAL'); } catch (Throwable $e) { /* default journal is fine */ }
+    return $pdo;
+}
+
+/* Connect to MySQL / MariaDB; create the database on first use when the account allows it. */
+function ww_open_mysql(array $cfg, array $opts): PDO {
+    $dbName = (string)($cfg['db_name'] ?? '');
+    $dsn = 'mysql:host=' . ($cfg['db_host'] ?? 'localhost')
+         . ';port=' . (int)($cfg['db_port'] ?? 3306) . ';charset=utf8mb4';
+    $user = (string)($cfg['db_user'] ?? '');
+    $pass = (string)($cfg['db_pass'] ?? '');
+    try {
+        return new PDO($dsn . ';dbname=' . $dbName, $user, $pass, $opts);
+    } catch (Throwable $databaseError) {
+        // The account may be allowed to create the database (for example WAMP's root account).
+        $server = new PDO($dsn, $user, $pass, $opts);
+        $server->exec('CREATE DATABASE IF NOT EXISTS `' . $dbName . '` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci');
+        return new PDO($dsn . ';dbname=' . $dbName, $user, $pass, $opts);
+    }
+}
+
+$driver = strtolower(trim((string)($cfg['db_driver'] ?? 'sqlite')));
+if (!in_array($driver, ['sqlite', 'mysql'], true)) {
+    fail("api/config.php: db_driver must be 'sqlite' or 'mysql'.", 500);
+}
+if ($driver === 'mysql' && !preg_match('/^[A-Za-z0-9_]{1,64}$/', (string)($cfg['db_name'] ?? ''))) {
     fail('The database name in api/config.php must contain only letters, numbers and underscores.', 500);
 }
-$mysqlDsn = 'mysql:host=' . ($cfg['db_host'] ?? 'localhost')
-          . ';port=' . (int)($cfg['db_port'] ?? 3306) . ';charset=utf8mb4';
+
 $pdoOptions = [
     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
     PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
     PDO::ATTR_EMULATE_PREPARES => false,
 ];
-$dbUser = (string)($cfg['db_user'] ?? '');
-$dbPass = (string)($cfg['db_pass'] ?? '');
 
 try {
-    try {
-        $pdo = new PDO($mysqlDsn . ';dbname=' . $dbName, $dbUser, $dbPass, $pdoOptions);
-    } catch (Throwable $databaseError) {
-        // WAMP's default root account can create the app database on first use.
-        $server = new PDO($mysqlDsn, $dbUser, $dbPass, $pdoOptions);
-        $server->exec('CREATE DATABASE IF NOT EXISTS `' . $dbName . '` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci');
-        $pdo = new PDO($mysqlDsn . ';dbname=' . $dbName, $dbUser, $dbPass, $pdoOptions);
-    }
+    $pdo = ($driver === 'sqlite') ? ww_open_sqlite($cfg, $pdoOptions) : ww_open_mysql($cfg, $pdoOptions);
 } catch (Throwable $e) {
-    fail('Cannot connect to MySQL. Check that WAMP MySQL is running and api/config.php has the correct host, port, username and password. The MySQL user must be allowed to create the database on first use.', 500);
+    fail($driver === 'sqlite'
+        ? 'Cannot open the built-in database file. Make sure the api/data folder exists and is writable (permission 755 or 775), then reload.'
+        : 'Cannot connect to MySQL. Check api/config.php (host, port, username, password) and that the MySQL server is running. The MySQL user must be allowed to create the database on first use.', 500);
 }
 
 try {
-    $pdo->exec(WW_DDL);
+    $pdo->exec($driver === 'sqlite' ? WW_DDL_SQLITE : WW_DDL_MYSQL);
 } catch (Throwable $e) {
-    fail('Cannot create the shared-storage table. Check that the MySQL user can create tables in the configured database.', 500);
+    fail('Cannot create the shared-storage table. Check that the database account can create tables.', 500);
 }
+
+$upsertSql = ($driver === 'sqlite')
+    ? 'INSERT INTO ww_docs (collection, id, data) VALUES (?, ?, ?)
+       ON CONFLICT(collection, id) DO UPDATE SET data = excluded.data, updated_at = CURRENT_TIMESTAMP'
+    : 'INSERT INTO ww_docs (collection, id, data) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE data = VALUES(data)';
 
 $action = $_GET['action'] ?? '';
 $body = [];
@@ -98,7 +154,7 @@ try {
     case 'ping': {
         $n = (int)$pdo->query("SELECT COUNT(*) FROM ww_docs WHERE collection = 'media'")->fetchColumn();
         respond([
-            'ok' => true, 'media' => $n,
+            'ok' => true, 'media' => $n, 'storage' => $driver,
             'upload_max_filesize' => ini_get('upload_max_filesize'),
             'post_max_size' => ini_get('post_max_size'),
         ]);
@@ -131,8 +187,7 @@ try {
         $data = $body['data'] ?? [];
         if (!is_array($data)) fail('data must be an object.');
         $json = json_encode($data, JSON_UNESCAPED_UNICODE);
-        $st = $pdo->prepare('INSERT INTO ww_docs (collection, id, data) VALUES (?, ?, ?)
-                             ON DUPLICATE KEY UPDATE data = VALUES(data)');
+        $st = $pdo->prepare($upsertSql);
         $st->execute([$c, $i, $json]);
         respond(['ok' => true]);
     }
@@ -160,9 +215,13 @@ try {
         if ($f['size'] > WW_MAX_BYTES) fail('File is too large (50 MB limit).', 413);
         $mime = (new finfo(FILEINFO_MIME_TYPE))->file($f['tmp_name']);
         if (!isset(WW_MIME[$mime])) fail('This file type is not allowed. Use JPG, PNG, WEBP, GIF, MP4, MOV or WEBM.', 415);
-        if (!is_dir($uploadDir) && !mkdir($uploadDir, 0755, true)) fail('Cannot create the uploads folder on the server.', 500);
+        if (!is_dir($uploadDir) && !@mkdir($uploadDir, 0755, true) && !is_dir($uploadDir)) {
+            fail('Cannot create the uploads folder on the server. Create an "uploads" folder beside index.html and make it writable.', 500);
+        }
         $name = bin2hex(random_bytes(16)) . '.' . WW_MIME[$mime];
-        if (!move_uploaded_file($f['tmp_name'], $uploadDir . '/' . $name)) fail('Cannot save the file on the server. Check that the uploads folder is writable.', 500);
+        if (!move_uploaded_file($f['tmp_name'], $uploadDir . '/' . $name)) {
+            fail('Cannot save the file on the server. Check that the uploads folder is writable (permission 755 or 775).', 500);
+        }
         respond(['id' => $name]);
     }
 
@@ -178,5 +237,5 @@ try {
         fail('Unknown action.', 400);
     }
 } catch (Throwable $e) {
-    fail('Database error. Check api/config.php and the MySQL user permissions.', 500);
+    fail('Database error. Check api/config.php and the storage folder permissions.', 500);
 }

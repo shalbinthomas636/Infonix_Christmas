@@ -1,8 +1,9 @@
 <?php
 /*
- * Winter Whispers - one-time setup.
- * Optional: enter non-default MySQL settings here. This page tests the existing database,
- * creates the table, saves api/config.php and then locks itself.
+ * Winter Whispers - one-time setup for MySQL / MariaDB (optional).
+ * The site already works without this page: it uses the built-in SQLite database in api/data/.
+ * Use this page only if you want MySQL instead. It tests the existing database, creates the
+ * table, saves api/config.php (db_driver = 'mysql') and then locks itself.
  */
 declare(strict_types=1);
 header('X-Content-Type-Options: nosniff');
@@ -84,7 +85,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     if (!$errors) {
-        $cfg = "<?php\n/* MySQL settings for Winter Whispers. Written by setup.php. */\nreturn [\n"
+        $cfg = "<?php\n/* Database settings for Winter Whispers. Written by setup.php (MySQL). */\nreturn [\n"
+             . "    'db_driver' => 'mysql',\n"
              . "    'db_host' => " . var_export($vals['host'], true) . ",\n"
              . "    'db_port' => " . (int)$vals['port'] . ",\n"
              . "    'db_name' => " . var_export($vals['name'], true) . ",\n"
@@ -111,7 +113,7 @@ $errHtml = '';
 foreach ($errors as $e) $errHtml .= '<div class="err">' . $e . '</div>';
 
 page('Winter Whispers setup', '<h1>Winter Whispers: one-time setup</h1>'
-    . '<p>Optional: enter your MySQL connection details if they differ from the WAMP defaults. This setup checks a database that already exists.</p>'
+    . '<p>Optional: use this only if you want MySQL instead of the built-in database. Enter your MySQL connection details. The database must already exist.</p>'
     . $errHtml
     . '<form method="post" action="setup.php" autocomplete="off">'
     . '<label>Database host<input name="host" value="' . h($vals['host']) . '" required><small>Usually <b>localhost</b>.</small></label>'

@@ -1,8 +1,9 @@
 /*
  * Winter Whispers - shared storage settings
  *
- * DEFAULT (PHP + MySQL on your web host): leave PHP_API as it is.
- *   The database settings go in api/config.php (see README.md). Nothing else to change here.
+ * DEFAULT (PHP + built-in SQLite database on your web host): leave PHP_API as it is.
+ *   The database is a file inside the project (api/data/). Nothing else to change here.
+ *   Optional MySQL instead: see api/config.php and README.md.
  *
  * Alternative (Supabase): leave PHP_API empty and fill in SUPABASE_URL and SUPABASE_ANON_KEY.
  * If both are empty, the site stores uploads on each device only (a warning bar is shown).
