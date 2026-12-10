@@ -438,11 +438,13 @@
       function show(fn) { if (document.body) fn(); else document.addEventListener('DOMContentLoaded', fn); }
       try {
         var r = await fetch(PHP_API + '?action=ping', { cache: 'no-store' });
-        var j = null; try { j = await r.json(); } catch (e) { /* ignore */ }
+        var text = await r.text(), j = null;
+        try { j = JSON.parse(text); } catch (e) { /* not JSON */ }
         if (!r.ok || !j || !j.ok) {
           var message = j && j.message;
           if (!message && r.ok) {
-            message = 'PHP_API returned HTTP ' + r.status + ' but not a valid MySQL health response. Open the WAMP copy of this project and confirm api/index.php is beside index.html.';
+            var snippet = String(text).replace(/\s+/g, ' ').trim().slice(0, 120);
+            message = 'api/index.php did not return the database reply (HTTP ' + r.status + ')' + (snippet ? ', it returned: "' + snippet + '"' : '') + '. Make sure PHP runs for this folder on your host and that api/index.php is uploaded beside index.html.';
           }
           throw new Error(message || ('PHP API request failed with status ' + r.status));
         }

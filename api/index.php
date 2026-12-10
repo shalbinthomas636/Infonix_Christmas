@@ -8,10 +8,17 @@
  */
 declare(strict_types=1);
 
+// Keep the reply pure JSON: PHP warnings go to the server log, never into the response.
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
+error_reporting(E_ALL);
+ob_start();
+
 header('Cache-Control: no-store');
 header('X-Content-Type-Options: nosniff');
 
 function respond($data, int $code = 200): void {
+    while (ob_get_level() > 0) { ob_end_clean(); }
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
     echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
